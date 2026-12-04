@@ -3,21 +3,15 @@
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
-
 #ifdef HAVE_LIBELF
 #include <libelf.h>
 #include <gelf.h>
 #endif
-
 #include <fcntl.h>
 #include <linux/kernel.h>
 
 #include "libbpf_internal.h"
 #include "str_error.h"
-
-
-
-#define STRERR_BUFSIZE  128
 
 /* A SHT_GNU_versym section holds 16-bit words. This bit is set if
  * the symbol is hidden and can only be seen when referenced using an
@@ -30,13 +24,15 @@
  */
 #define VERSYM_VERSION	0x7fff
 
-
-#ifdef  HAVE_LIBELF
+#ifdef HAVE_LIBELF
 int elf_open(const char *binary_path, struct elf_fd *elf_fd)
 {
 	char errmsg[STRERR_BUFSIZE];
 	int fd, ret;
 	Elf *elf;
+
+	elf_fd->elf = NULL;
+	elf_fd->fd = -1;
 
 	if (elf_version(EV_CURRENT) == EV_NONE) {
 		pr_warn("elf: failed to init libelf for %s\n", binary_path);
@@ -62,19 +58,23 @@ int elf_open(const char *binary_path, struct elf_fd *elf_fd)
 #elif HAVE_ELFIO
 int elf_open(const char *binary_path, struct elf_fd *elf_fd)
 {
-	pelfio_t pelfio = elfio_new();
-	bool ret = false;
-	ret = elfio_load(pelfio, binary_path);
-	if (!ret) {
+	pelfio_t pelfio;
+
+	elf_fd->elf = NULL;
+	elf_fd->fd = -1;
+
+	pelfio = elfio_new();
+	if (!pelfio)
+		return -ENOMEM;
+	if (!elfio_load(pelfio, binary_path)) {
 		pr_warn("elf: could not read elf from %s: %s\n", binary_path, elf_errmsg(-1));
+		elfio_delete(pelfio);
 		return -LIBBPF_ERRNO__FORMAT;
 	}
 	elf_fd->elf = pelfio;
-	elf_fd->fd = -1;
 	return 0;
 }
 #endif
-
 
 void elf_close(struct elf_fd *elf_fd)
 {
@@ -89,7 +89,7 @@ void elf_close(struct elf_fd *elf_fd)
 }
 
 /* Return next ELF section of sh_type after scn, or first of that type if scn is NULL. */
-#ifdef  HAVE_LIBELF
+#ifdef HAVE_LIBELF
 static Elf_Scn *elf_find_next_scn_by_type(Elf *elf, int sh_type, Elf_Scn *scn)
 {
 	while ((scn = elf_nextscn(elf, scn)) != NULL) {
@@ -105,26 +105,29 @@ static Elf_Scn *elf_find_next_scn_by_type(Elf *elf, int sh_type, Elf_Scn *scn)
 #elif HAVE_ELFIO
 static psection_t elf_find_next_scn_by_type(pelfio_t pelfio, int sh_type, psection_t pscn)
 {
-    int secno = elfio_get_sections_num(pelfio);
-    int j = 0;
-    if (pscn != NULL) {
-        for (int i = 0; i < secno; i++) {
-            psection_t psection = elfio_get_section_by_index(pelfio, i);
-            if (psection == pscn) {
-                j = i;
-            }
-        }
-    }
-    for (; j < secno; j++) {
-        psection_t psection = elfio_get_section_by_index(pelfio, j);
-        Elf_Word sec_type = elfio_section_get_type(psection);
-        if (sec_type == sh_type) {
-            return psection;
-        }
-    }
-    return NULL;
+	int secno = elfio_get_sections_num(pelfio);
+	int j = 0;
+
+	if (pscn != NULL) {
+		for (int i = 0; i < secno; i++) {
+			psection_t psection = elfio_get_section_by_index(pelfio, i);
+
+			if (psection == pscn) {
+				j = i;
+				break;
+			}
+		}
+	}
+	for (; j < secno; j++) {
+		psection_t psection = elfio_get_section_by_index(pelfio, j);
+		Elf_Word sec_type = elfio_section_get_type(psection);
+
+		if (sec_type == sh_type)
+			return psection;
+	}
+	return NULL;
 }
-#endif 
+#endif
 
 struct elf_sym {
 	const char *name;
@@ -135,11 +138,14 @@ struct elf_sym {
 };
 
 struct elf_sym_iter {
-#ifdef  HAVE_LIBELF
+#ifdef HAVE_LIBELF
 	Elf *elf;
 #elif HAVE_ELFIO
 	pelfio_t elf;
 	psection_t symsSec;
+	Elf_Data syms_data;
+	Elf_Data versyms_data;
+	Elf_Data verdefs_data;
 #endif
 	Elf_Data *syms;
 	Elf_Data *versyms;
@@ -152,7 +158,7 @@ struct elf_sym_iter {
 	int st_type;
 };
 
-#ifdef  HAVE_LIBELF
+#ifdef HAVE_LIBELF
 static int elf_sym_iter_new(struct elf_sym_iter *iter,
 			    Elf *elf, const char *binary_path,
 			    int sh_type, int st_type)
@@ -212,51 +218,72 @@ static int elf_sym_iter_new(struct elf_sym_iter *iter,
 	return 0;
 }
 #elif HAVE_ELFIO
-static int elf_sym_iter_new(struct elf_sym_iter *iter,pelfio_t elf, const char *binary_path, int sh_type, int st_type)
+static int elf_sym_iter_new(struct elf_sym_iter *iter,
+			    pelfio_t elf, const char *binary_path,
+			    int sh_type, int st_type)
 {
 	psection_t pSec = NULL;
+	Elf_Xword entsize;
+
 	memset(iter, 0, sizeof(*iter));
+
 	pSec = elf_find_next_scn_by_type(elf, sh_type, NULL);
+	if (!pSec) {
+		pr_debug("elf: failed to find symbol table ELF sections in '%s'\n",
+			 binary_path);
+		return -ENOENT;
+	}
+
 	iter->strtabidx = elfio_section_get_link(pSec);
-	iter->syms->d_buf = (void*)elfio_section_get_data(pSec);
+	iter->syms = &iter->syms_data;
+	iter->syms->d_buf = (void *)elfio_section_get_data(pSec);
 	iter->syms->d_size = elfio_section_get_size(pSec);
 	if (!iter->syms->d_buf) {
 		pr_warn("elf: failed to get symbols for symtab section in '%s': %s\n",
 			binary_path, elf_errmsg(-1));
 		return -EINVAL;
 	}
-	iter->nr_syms = iter->syms->d_size / elfio_section_get_entry_size(pSec);
+	entsize = elfio_section_get_entry_size(pSec);
+	iter->nr_syms = entsize ? iter->syms->d_size / entsize : 0;
 	iter->symsSec = pSec;
 	iter->elf = elf;
 	iter->st_type = st_type;
+
 	/* Version symbol table is meaningful to dynsym only */
 	if (sh_type != SHT_DYNSYM)
 		return 0;
+
 	pSec = elf_find_next_scn_by_type(elf, SHT_GNU_versym, NULL);
-	if (!pSec) {
+	if (!pSec)
 		return 0;
-	}
-	iter->versyms->d_buf = (void*)elfio_section_get_data(pSec);
+	iter->versyms = &iter->versyms_data;
+	iter->versyms->d_buf = (void *)elfio_section_get_data(pSec);
 	iter->versyms->d_size = elfio_section_get_size(pSec);
+
 	pSec = elf_find_next_scn_by_type(elf, SHT_GNU_verdef, NULL);
-	if (!pSec) {
+	if (!pSec)
 		return 0;
-	}
-	iter->verdefs->d_buf = (void*)elfio_section_get_data(pSec);
+	iter->verdefs = &iter->verdefs_data;
+	iter->verdefs->d_buf = (void *)elfio_section_get_data(pSec);
 	iter->verdefs->d_size = elfio_section_get_size(pSec);
 	if (!iter->verdefs->d_buf) {
 		pr_warn("elf: failed to get verdef ELF section in '%s'\n", binary_path);
 		return -EINVAL;
 	}
 	iter->verdef_strtabidx = elfio_section_get_link(pSec);
+
 	return 0;
 }
-#endif
 
-#ifdef  HAVE_ELFIO
 static GElf_Shdr *elf_sec_hdr_by_idx(const pelfio_t elf, size_t idx, GElf_Shdr *sheader)
 {
-	psection_t psection = elfio_get_section_by_index(elf, idx);
+	psection_t psection;
+
+	if (idx >= elfio_get_sections_num(elf))
+		return NULL;
+	psection = elfio_get_section_by_index(elf, idx);
+	if (!psection)
+		return NULL;
 	sheader->sh_name = elfio_section_get_name_string_offset(psection);
 	sheader->sh_type = elfio_section_get_type(psection);
 	sheader->sh_flags = elfio_section_get_flags(psection);
@@ -269,23 +296,24 @@ static GElf_Shdr *elf_sec_hdr_by_idx(const pelfio_t elf, size_t idx, GElf_Shdr *
 	sheader->sh_entsize = elfio_section_get_entry_size(psection);
 	return sheader;
 }
-#endif  //HAVE_ELFIO
-
+#endif
 
 static struct elf_sym *elf_sym_iter_next(struct elf_sym_iter *iter)
 {
 	struct elf_sym *ret = &iter->sym;
 	GElf_Sym *sym = &ret->sym;
+	const char *name = NULL;
 	GElf_Versym versym;
-#ifdef  HAVE_LIBELF
+#ifdef HAVE_LIBELF
 	Elf_Scn *sym_scn;
 #elif HAVE_ELFIO
-	psection_t sym_scn;
+	psection_t psection;
+	pstring_t strstring;
 #endif
-	const char *name = NULL;
 	size_t idx;
+
 	for (idx = iter->next_sym_idx; idx < iter->nr_syms; idx++) {
-#ifdef  HAVE_LIBELF
+#ifdef HAVE_LIBELF
 		if (!gelf_getsym(iter->syms, idx, sym))
 			continue;
 		if (GELF_ST_TYPE(sym->st_info) != iter->st_type)
@@ -299,42 +327,46 @@ static struct elf_sym *elf_sym_iter_next(struct elf_sym_iter *iter)
 		if (!gelf_getshdr(sym_scn, &ret->sh))
 			continue;
 #elif HAVE_ELFIO
-		if(memcpy(sym,iter->syms->d_buf + idx,sizeof(GElf_Sym)) == NULL) {
+		if ((idx + 1) * sizeof(GElf_Sym) > iter->syms->d_size)
 			continue;
-		}
-		if(((sym->st_info) & 0xf) != iter->st_type) {
+		memcpy(sym, (char *)iter->syms->d_buf + idx * sizeof(GElf_Sym),
+		       sizeof(GElf_Sym));
+		if (ELF64_ST_TYPE(sym->st_info) != iter->st_type)
 			continue;
-		}
-		psection_t psection = elfio_get_section_by_index(iter->elf, iter->strtabidx);
+		psection = elfio_get_section_by_index(iter->elf, iter->strtabidx);
 		if (!psection)
 			return NULL;
-		pstring_t strstring = elfio_string_section_accessor_new(psection);
+		strstring = elfio_string_section_accessor_new(psection);
 		name = elfio_string_get_string(strstring, sym->st_name);
-		if(!name) {
+		elfio_string_section_accessor_delete(strstring);
+		if (!name)
 			continue;
-		}
-		if(!elf_sec_hdr_by_idx(iter->elf, sym->st_shndx, &ret->sh)) {
+		if (!elf_sec_hdr_by_idx(iter->elf, sym->st_shndx, &ret->sh))
 			continue;
-		}
 #endif
+
 		iter->next_sym_idx = idx + 1;
 		ret->name = name;
 		ret->ver = 0;
 		ret->hidden = false;
+
 		if (iter->versyms) {
-#ifdef  HAVE_LIBELF
-	if (!gelf_getversym(iter->versyms, idx, &versym))
+#ifdef HAVE_LIBELF
+			if (!gelf_getversym(iter->versyms, idx, &versym))
 				continue;
 #elif HAVE_ELFIO
-		if (memcpy(&versym, iter->versyms->d_buf + idx, sizeof(GElf_Versym)) == NULL) {
-			continue;
-		}
+			if ((idx + 1) * sizeof(GElf_Versym) > iter->versyms->d_size)
+				continue;
+			memcpy(&versym,
+			       (char *)iter->versyms->d_buf + idx * sizeof(GElf_Versym),
+			       sizeof(GElf_Versym));
 #endif
-		ret->ver = versym & VERSYM_VERSION;
-		ret->hidden = versym & VERSYM_HIDDEN;
+			ret->ver = versym & VERSYM_VERSION;
+			ret->hidden = versym & VERSYM_HIDDEN;
 		}
 		return ret;
 	}
+
 	return NULL;
 }
 
@@ -343,40 +375,57 @@ static const char *elf_get_vername(struct elf_sym_iter *iter, int ver)
 	GElf_Verdaux verdaux;
 	GElf_Verdef verdef;
 	int offset;
+
 	if (!iter->verdefs)
 		return NULL;
+
 	offset = 0;
-#ifdef  HAVE_LIBELF
+#ifdef HAVE_LIBELF
 	while (gelf_getverdef(iter->verdefs, offset, &verdef)) {
 		if (verdef.vd_ndx != ver) {
 			if (!verdef.vd_next)
 				break;
+
 			offset += verdef.vd_next;
 			continue;
 		}
-	 if (!gelf_getverdaux(iter->verdefs, offset + verdef.vd_aux, &verdaux))
+
+		if (!gelf_getverdaux(iter->verdefs, offset + verdef.vd_aux, &verdaux))
 			break;
+
 		return elf_strptr(iter->elf, iter->verdef_strtabidx, verdaux.vda_name);
+
 	}
 #elif HAVE_ELFIO
-	while (memcpy(&verdef, (void *)iter->verdefs->d_buf + offset, sizeof(GElf_Verdef)) != NULL) {
+	while (offset + (int)sizeof(GElf_Verdef) <= (int)iter->verdefs->d_size) {
+		memcpy(&verdef, (char *)iter->verdefs->d_buf + offset, sizeof(GElf_Verdef));
 		if (verdef.vd_ndx != ver) {
 			if (!verdef.vd_next)
 				break;
+
 			offset += verdef.vd_next;
 			continue;
 		}
-		if(memcpy(&verdaux, (void *)iter->verdefs->d_buf + offset + verdef.vd_aux, sizeof(GElf_Verdaux)) == NULL) {
+
+		if (offset + verdef.vd_aux + (int)sizeof(GElf_Verdaux) >
+		    (int)iter->verdefs->d_size)
 			break;
-		}
-		psection_t psection = elfio_get_section_by_index(iter->elf, iter->verdef_strtabidx);
+		memcpy(&verdaux,
+		       (char *)iter->verdefs->d_buf + offset + verdef.vd_aux,
+		       sizeof(GElf_Verdaux));
+
+		psection_t psection = elfio_get_section_by_index(iter->elf,
+								 iter->verdef_strtabidx);
 		if (!psection)
 			return NULL;
 		pstring_t strstring = elfio_string_section_accessor_new(psection);
-		return elfio_string_get_string(strstring, verdaux.vda_name);
+		const char *vername = elfio_string_get_string(strstring, verdaux.vda_name);
+
+		elfio_string_section_accessor_delete(strstring);
+		return vername;
 	}
 #endif
-return NULL;
+	return NULL;
 }
 
 static bool symbol_match(struct elf_sym_iter *iter, int sh_type, struct elf_sym *sym,
@@ -432,7 +481,7 @@ static unsigned long elf_sym_offset(struct elf_sym *sym)
  * reporting matters. "name" matches symbol name or name@@LIB for library
  * functions.
  */
-#ifdef HAVE_LIBELF  
+#ifdef HAVE_LIBELF
 long elf_find_func_offset(Elf *elf, const char *binary_path, const char *name)
 #elif HAVE_ELFIO
 long elf_find_func_offset(pelfio_t elf, const char *binary_path, const char *name)
@@ -443,7 +492,7 @@ long elf_find_func_offset(pelfio_t elf, const char *binary_path, const char *nam
 	bool is_shared_lib;
 	long ret = -ENOENT;
 	size_t name_len;
-#ifdef  HAVE_LIBELF
+#ifdef HAVE_LIBELF
 	GElf_Ehdr ehdr;
 
 	if (!gelf_getehdr(elf, &ehdr)) {
@@ -451,12 +500,13 @@ long elf_find_func_offset(pelfio_t elf, const char *binary_path, const char *nam
 		ret = -LIBBPF_ERRNO__FORMAT;
 		goto out;
 	}
-
 	/* for shared lib case, we do not need to calculate relative offset */
 	is_shared_lib = ehdr.e_type == ET_DYN;
 #elif HAVE_ELFIO
-	is_shared_lib = (ET_DYN == elfio_get_type(elf));
+	/* for shared lib case, we do not need to calculate relative offset */
+	is_shared_lib = (elfio_get_type(elf) == ET_DYN);
 #endif
+
 	/* Does name specify "@@LIB_VER" or "@LIB_VER" ? */
 	at_symbol = strchr(name, '@');
 	if (at_symbol) {
@@ -572,7 +622,8 @@ static int symbol_cmp(const void *a, const void *b)
  * size, that needs to be released by the caller.
  */
 int elf_resolve_syms_offsets(const char *binary_path, int cnt,
-			     const char **syms, unsigned long **poffsets)
+			     const char **syms, unsigned long **poffsets,
+			     int st_type)
 {
 	int sh_types[2] = { SHT_DYNSYM, SHT_SYMTAB };
 	int err = 0, i, cnt_done = 0;
@@ -603,7 +654,7 @@ int elf_resolve_syms_offsets(const char *binary_path, int cnt,
 		struct elf_sym_iter iter;
 		struct elf_sym *sym;
 
-		err = elf_sym_iter_new(&iter, elf_fd.elf, binary_path, sh_types[i], STT_FUNC);
+		err = elf_sym_iter_new(&iter, elf_fd.elf, binary_path, sh_types[i], st_type);
 		if (err == -ENOENT)
 			continue;
 		if (err)
